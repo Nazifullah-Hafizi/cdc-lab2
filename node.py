@@ -10,6 +10,7 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
 
 clock = 0
+vector_clock = {NODE_ID: 0}
 messages = []
 received = set()
 lock = threading.Lock()
@@ -70,10 +71,12 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 clock += 1
+                vector_clock[NODE_ID] += 1
                 message = {
                     "text": body["text"],
                     "from": NODE_ID,
-                    "lamport": clock
+                    "lamport": clock,
+                    "vc": vector_clock.copy()
                 }
 
                 messages.append(message)
@@ -91,6 +94,13 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if message_id not in received:
                     clock = max(clock, message["lamport"]) + 1
+
+                    for node, value in message["vc"].items():
+                        vector_clock[node] = max(
+                            vector_clock.get(node, 0), value
+                        )
+
+                    vector_clock[NODE_ID] += 1
                     received.add(message_id)
                     messages.append(message)
 
