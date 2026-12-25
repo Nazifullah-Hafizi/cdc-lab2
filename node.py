@@ -3,6 +3,7 @@ import os
 import time
 import threading
 import queue
+import uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -17,6 +18,9 @@ seen_counts = {}
 pending = {}
 store = {}
 write_counters = {}
+balance = 1000
+snapshots = {}
+transfers_seen = set()
 lock = threading.Lock()
 outboxes = {peer: queue.Queue() for peer in PEERS}
 
@@ -42,6 +46,23 @@ def merge_version(key, version):
     ] + [version]
 
 
+def start_snapshot(sid):
+    names = [peer.split(":")[0] for peer in PEERS]
+
+    snapshots[sid] = {
+        "balance": balance,
+        "open": set(names),
+        "in_flight": {name: [] for name in names}
+    }
+
+    for peer in PEERS:
+        outboxes[peer].put({
+            "kind": "marker",
+            "id": sid,
+            "from": NODE_ID
+        })
+
+
 def send_worker(peer):
     while True:
         message = outboxes[peer].get()
@@ -50,7 +71,7 @@ def send_worker(peer):
             try:
                 data = json.dumps(message).encode()
                 request = urllib.request.Request(
-                    f"http://{peer}/replicate" if message.get("kind") == "kv" else f"http://{peer}/receive",
+                    f"http://{peer}" + {"kv": "/replicate", "marker": "/marker", "transfer": "/receive_transfer"}.get(message.get("kind"), "/receive"),
                     data=data,
                     headers={"Content-Type": "application/json"},
                     method="POST"
@@ -77,6 +98,25 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(length) or "{}")
     def do_GET(self):
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+
+        if self.path.startswith("/snapshot/"):
+            sid = self.path.split("/")[-1]
+
+            with lock:
+                if sid not in snapshots:
+                    return self.reply(404, {"error": "not found"})
+
+                snap = snapshots[sid]
+
+                return self.reply(200, {
+                    "done": not snap["open"],
+                    "balance": snap["balance"],
+                    "in_flight": snap["in_flight"]
+                })
+
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
 
@@ -94,7 +134,62 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        global clock
+        global clock, balance
+
+        if self.path == "/transfer":
+            body = self.body()
+            target = body["to"]
+            amount = body["amount"]
+
+            with lock:
+                balance -= amount
+
+                for peer in PEERS:
+                    if peer.split(":")[0] == target:
+                        outboxes[peer].put({
+                            "kind": "transfer",
+                            "id": uuid.uuid4().hex,
+                            "from": NODE_ID,
+                            "amount": amount
+                        })
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/receive_transfer":
+            body = self.body()
+
+            with lock:
+                if body["id"] not in transfers_seen:
+                    transfers_seen.add(body["id"])
+                    balance += body["amount"]
+
+                    for snap in snapshots.values():
+                        if body["from"] in snap["open"]:
+                            snap["in_flight"][body["from"]].append(
+                                body["amount"]
+                            )
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            sid = uuid.uuid4().hex
+
+            with lock:
+                start_snapshot(sid)
+
+            return self.reply(200, {"id": sid})
+
+        if self.path == "/marker":
+            body = self.body()
+            sid = body["id"]
+
+            with lock:
+                if sid not in snapshots:
+                    start_snapshot(sid)
+
+                snapshots[sid]["open"].discard(body["from"])
+
+            return self.reply(200, {"ok": True})
 
         if self.path == "/replicate":
             body = self.body()
