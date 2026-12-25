@@ -13,6 +13,8 @@ clock = 0
 vector_clock = {NODE_ID: 0}
 messages = []
 received = set()
+seen_counts = {}
+pending = {}
 lock = threading.Lock()
 outboxes = {peer: queue.Queue() for peer in PEERS}
 
@@ -76,11 +78,13 @@ class Handler(BaseHTTPRequestHandler):
                     "text": body["text"],
                     "from": NODE_ID,
                     "lamport": clock,
-                    "vc": vector_clock.copy()
+                    "vc": vector_clock.copy(),
+                    "seen": seen_counts.copy()
                 }
 
                 messages.append(message)
                 received.add((NODE_ID, clock))
+                seen_counts[NODE_ID] = seen_counts.get(NODE_ID, 0) + 1
 
                 for peer in PEERS:
                     outboxes[peer].put(message)
@@ -93,16 +97,36 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 if message_id not in received:
-                    clock = max(clock, message["lamport"]) + 1
+                    pending[message_id] = message
 
-                    for node, value in message["vc"].items():
-                        vector_clock[node] = max(
-                            vector_clock.get(node, 0), value
+                changed = True
+
+                while changed:
+                    changed = False
+
+                    for key, item in list(pending.items()):
+                        ready = all(
+                            seen_counts.get(node, 0) >= count
+                            for node, count in item["seen"].items()
                         )
 
-                    vector_clock[NODE_ID] += 1
-                    received.add(message_id)
-                    messages.append(message)
+                        if ready:
+                            clock = max(clock, item["lamport"]) + 1
+
+                            for node, value in item["vc"].items():
+                                vector_clock[node] = max(
+                                    vector_clock.get(node, 0), value
+                                )
+
+                            vector_clock[NODE_ID] += 1
+
+                            sender = item["from"]
+                            seen_counts[sender] = seen_counts.get(sender, 0) + 1
+
+                            messages.append(item)
+                            received.add(key)
+                            del pending[key]
+                            changed = True
 
             return self.reply(200, {"ok": True})
 
